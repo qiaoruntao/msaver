@@ -3,7 +3,7 @@ use std::env;
 use std::fmt::Debug;
 use std::sync::{Arc, Mutex};
 
-use mongodb::bson::Document;
+use mongodb::bson::{serialize_to_document, Document};
 use rusqlite::{params, Connection};
 use serde::Serialize;
 use tokio::task::JoinHandle;
@@ -176,7 +176,7 @@ impl MongodbQueuedSaver {
         obj: &T,
     ) -> bool {
         trace!("save into collection {}", collection_name.as_ref());
-        let document = match info_span!("serialize_part").in_scope(|| bson::to_document(obj)) {
+        let document = match info_span!("serialize_part").in_scope(|| serialize_to_document(obj)) {
             Ok(v) => v,
             Err(e) => {
                 error!("failed to serialize obj {}", e);

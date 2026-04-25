@@ -10,7 +10,7 @@ use anyhow::anyhow;
 use chrono::{DateTime, Local};
 use deadpool_sqlite::{Config, Pool, Runtime};
 use futures::StreamExt;
-use mongodb::bson::{doc, Document};
+use mongodb::bson::{deserialize_from_document, doc, serialize_to_bson, Document};
 use mongodb::error::ErrorKind::BulkWrite;
 use mongodb::error::{BulkWriteError, Error, ErrorKind, WriteError, WriteFailure};
 use mongodb::options::{ClientOptions, InsertManyOptions, InsertOneOptions, WriteConcern};
@@ -52,10 +52,15 @@ impl MongodbSaver {
     #[instrument]
     pub async fn init(connection_str: impl AsRef<str> + Debug) -> Self {
         let connection_str = connection_str.as_ref();
-        let client_options = ClientOptions::parse(connection_str).await.unwrap();
-        let target_database = client_options.default_database.clone().unwrap();
+        let client_options = ClientOptions::parse(connection_str)
+            .await
+            .expect("client options must be provided");
+        let target_database = client_options
+            .default_database
+            .clone()
+            .expect("database must be provided in connection str");
         // Get a handle to the deployment.
-        let client = Client::with_options(client_options).unwrap();
+        let client = Client::with_options(client_options).expect("client options must be provided");
         let database = client.database(target_database.as_str());
 
         // init split database
@@ -102,7 +107,7 @@ impl MongodbSaver {
         obj: &T,
     ) -> anyhow::Result<Option<InsertOneResult>> {
         let document = info_span!("serialize_part").in_scope(|| {
-            let result = bson::to_bson(obj).unwrap();
+            let result = serialize_to_bson(obj).unwrap();
             let now = Local::now();
             doc! {"time":now, "data":&result}
         });
@@ -134,7 +139,7 @@ impl MongodbSaver {
         obj: &T,
         now: DateTime<Local>,
     ) -> anyhow::Result<Option<InsertOneResult>> {
-        let result = bson::to_bson(obj)?;
+        let result = serialize_to_bson(obj)?;
         let document = doc! {"time":now, "data":&result};
         MongodbSaver::save_collection_inner(self.get_collection(collection_name), &document).await
     }
@@ -149,7 +154,7 @@ impl MongodbSaver {
         let documents = info_span!("batch_serialize_part").in_scope(|| {
             objs.iter()
                 // TODO
-                .map(|obj| doc! {"time":now, "data":bson::to_bson(obj).unwrap()})
+                .map(|obj| doc! {"time":now, "data":serialize_to_bson(obj).unwrap()})
                 .collect::<Vec<_>>()
         });
         tokio::select! {
@@ -333,7 +338,7 @@ impl MongodbSaver {
         match next {
             None => Err(anyhow!("not found")),
             Some(Err(e)) => Err(anyhow!(e)),
-            Some(Ok(value)) => match bson::from_document(value) {
+            Some(Ok(value)) => match deserialize_from_document(value) {
                 Ok(value) => Ok(value),
                 Err(e) => Err(anyhow!(e)),
             },
@@ -588,7 +593,7 @@ impl MongodbSaver {
 mod test {
     use std::env;
 
-    use mongodb::bson::doc;
+    use mongodb::bson::{doc, serialize_to_bson};
     use qrt_log_utils::{init_logger, LoggerConfig};
     use serde::Serialize;
 
@@ -602,7 +607,7 @@ mod test {
     #[tokio::test]
     async fn test_sqlite() {
         init_logger("msaver", LoggerConfig::default());
-        let result = bson::to_bson(&TestData { num: 1 }).unwrap();
+        let result = serialize_to_bson(&TestData { num: 1 }).unwrap();
         let now = chrono::Local::now();
         let document = doc! {"time":now, "data":&result};
 
@@ -622,7 +627,7 @@ mod test {
 
     #[tokio::test]
     async fn test_bunk() {
-        let result = bson::to_bson(&TestData { num: 2 }).unwrap();
+        let result = serialize_to_bson(&TestData { num: 2 }).unwrap();
         let now = chrono::Local::now();
         let document = doc! {"time":now, "data":&result};
 

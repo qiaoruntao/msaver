@@ -1,7 +1,7 @@
-use std::env;
-use qrt_log_utils::{init_logger, LoggerConfig};
-use tracing::info;
 use msaver::mongodb_saver::MongodbSaver;
+use qrt_log_utils::{init_logger, LoggerConfig};
+use std::env;
+use tracing::info;
 
 #[tokio::main]
 async fn main() {

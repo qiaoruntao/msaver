@@ -10,8 +10,8 @@ description = "A lib for Rust to save or read data from mongodb"
 [dependencies]
 tracing = "0"
 serde = "1"
-mongodb = { version = "3", features = ["zstd-compression"] }
-bson = { version = "2", features = ["chrono-0_4"] }
+mongodb = { version = "3", features = ["zstd-compression", "bson-3"] }
+bson = { version = "3", features = ["chrono-0_4"] }
 chrono = { version = "0", features = ["serde"] }
 anyhow = "1"
 futures = "0"
