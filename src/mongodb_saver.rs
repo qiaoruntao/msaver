@@ -17,13 +17,12 @@ use mongodb::options::{ClientOptions, InsertManyOptions, InsertOneOptions, Write
 use mongodb::results::InsertOneResult;
 use mongodb::{Client, Collection, Database};
 use once_cell::sync::OnceCell;
-use qrt_log_utils::opentelemetry::metrics::{Counter, Histogram};
-use qrt_log_utils::opentelemetry::{global, KeyValue};
-use qrt_log_utils::tracing::{error, info, instrument};
+use otel_log_wrapper::opentelemetry::metrics::{Counter, Histogram};
+use otel_log_wrapper::opentelemetry::{global, KeyValue};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use tokio::task::JoinHandle;
-use tracing::{info_span, trace, warn};
+use tracing::{error, info, info_span, instrument, trace, warn};
 
 #[derive(Clone)]
 pub struct MongodbSaver {
@@ -594,7 +593,7 @@ mod test {
     use std::env;
 
     use mongodb::bson::{doc, serialize_to_bson};
-    use qrt_log_utils::{init_logger, LoggerConfig};
+    use otel_log_wrapper::LoggerConfig;
     use serde::Serialize;
 
     use crate::mongodb_saver::MongodbSaver;
@@ -606,7 +605,10 @@ mod test {
 
     #[tokio::test]
     async fn test_sqlite() {
-        init_logger("msaver", LoggerConfig::default());
+        LoggerConfig::builder("msaver")
+            .log_directives("off,msaver=info")
+            .init()
+            .expect("failed to initialize OpenTelemetry logger");
         let result = serialize_to_bson(&TestData { num: 1 }).unwrap();
         let now = chrono::Local::now();
         let document = doc! {"time":now, "data":&result};

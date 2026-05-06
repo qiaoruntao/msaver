@@ -212,7 +212,7 @@ mod test {
     use std::time::Duration;
 
     use mongodb::bson::doc;
-    use qrt_log_utils::{init_logger, LoggerConfig};
+    use otel_log_wrapper::LoggerConfig;
 
     use crate::mongodb_queued_saver::MongodbQueuedSaver;
     use crate::mongodb_saver::MongodbSaver;
@@ -246,7 +246,10 @@ mod test {
     // TODO: drop is not necessary since not all messages are sent to flush service
     #[tokio::test]
     async fn test_drop() {
-        init_logger("test_drop", LoggerConfig::default());
+        LoggerConfig::builder("test_drop")
+            .log_directives("off,test_drop=info")
+            .init()
+            .expect("failed to initialize OpenTelemetry logger");
         let saver_db_str = env::var("MongoDbSaverStr").expect("need saver db str");
         let mongodb_saver = MongodbSaver::init(saver_db_str.as_str()).await;
         let queued_saver = MongodbQueuedSaver::create(mongodb_saver);
