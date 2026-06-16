@@ -11,7 +11,7 @@ build = "build.rs"
 [dependencies]
 tracing = "0"
 serde = "1"
-mongodb = { version = "3", features = ["zstd-compression", "bson-3"] }
+mongodb = { version = "3", default-features = false, features = ["compat-3-3-0", "bson-3", "rustls-tls", "dns-resolver", "zstd-compression"] }
 bson = { version = "3", features = ["chrono-0_4"] }
 chrono = { version = "0", features = ["serde"] }
 anyhow = "1"
