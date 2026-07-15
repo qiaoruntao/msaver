@@ -25,3 +25,5 @@ Cargo.lock
 out
 gen
 *.sqlite
+.DS_Store
+**/.DS_Store
