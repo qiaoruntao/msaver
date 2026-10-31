@@ -457,14 +457,17 @@ impl MongodbSaver {
         info!("start to get_sqlite_cnt");
         let conn = pool.get().await.unwrap();
         conn.interact(|conn| {
-            match conn.query_row_and_then("SELECT count(id) FROM saved", [], |row| row.get(0)) {
+            // SQLite count() is an i64; newer rusqlite has no FromSql for u64.
+            match conn.query_row_and_then("SELECT count(id) FROM saved", [], |row| {
+                row.get::<_, i64>(0)
+            }) {
                 Err(e) => {
                     error!("failed to get sqlite cnt {}", e);
                     None
                 }
                 Ok(cnt) => {
                     info!("sqlite cnt is {}", cnt);
-                    Some(cnt)
+                    u64::try_from(cnt).ok()
                 }
             }
         })
