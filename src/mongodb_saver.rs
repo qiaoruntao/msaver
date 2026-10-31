@@ -110,11 +110,25 @@ impl MongodbSaver {
             let now = Local::now();
             doc! {"time":now, "data":&result}
         });
+        self.save_document(collection_name, &document).await
+    }
+
+    /// Insert `document` as-is: no `{time, data}` wrapper, and the caller may set `_id`.
+    ///
+    /// Same failure handling as [`Self::save_collection`]: a duplicate `_id` (E11000)
+    /// returns `Ok(None)`, and an error or a 10 s timeout writes the document to the
+    /// local SQLite fallback. Setting `_id` makes a later drain of that copy idempotent.
+    #[instrument(skip(self, document))]
+    pub async fn save_document(
+        &self,
+        collection_name: impl AsRef<str> + Debug,
+        document: &Document,
+    ) -> anyhow::Result<Option<InsertOneResult>> {
         tokio::select! {
-            result = MongodbSaver::save_collection_inner(self.get_collection(collection_name.as_ref()), &document)=>{
+            result = MongodbSaver::save_collection_inner(self.get_collection(collection_name.as_ref()), document)=>{
                 if result.is_err() {
                     // this function is called outside of this module, can save to local now
-                    if MongodbSaver::write_local_inner(self.sqlite_pool.clone(), collection_name.as_ref(), &document).await {
+                    if MongodbSaver::write_local_inner(self.sqlite_pool.clone(), collection_name.as_ref(), document).await {
                         self.dirty.store(true, SeqCst);
                     }
                 }
@@ -123,7 +137,7 @@ impl MongodbSaver {
             _=tokio::time::sleep(Duration::from_secs(10))=>{
                 let msg="mongodb save timeout, write local now";
                 warn!(msg);
-                if MongodbSaver::write_local_inner(self.sqlite_pool.clone(), collection_name.as_ref(), &document).await {
+                if MongodbSaver::write_local_inner(self.sqlite_pool.clone(), collection_name.as_ref(), document).await {
                     self.dirty.store(true, SeqCst);
                 }
                 Err(anyhow!(msg))
@@ -374,7 +388,12 @@ impl MongodbSaver {
         let vec = array
             .iter()
             .map(|data_element| {
-                let data = serde_json::to_string(&data_element).unwrap();
+                // Canonical extended JSON keeps BSON types (Int64, Double, dates) through
+                // the SQLite round trip; plain serde_json turned small Int64 into Int32.
+                let data = match serialize_to_bson(&data_element) {
+                    Ok(bson) => bson.into_canonical_extjson().to_string(),
+                    Err(_) => serde_json::to_string(&data_element).unwrap(),
+                };
                 RowData {
                     id: 0,
                     collection_name: collection_name.as_ref().to_string(),
@@ -646,5 +665,71 @@ mod test {
         // tokio::time::sleep(Duration::from_secs(3600)).await;
         // mongodb_saver.write_local("aaa", &document).await;
         // mongodb_saver.pop_local().await;
+    }
+
+    /// A document with a caller-set `_id` and a BSON date must come back from the SQLite
+    /// fallback with the same `_id` and field types, and a second drain must not duplicate.
+    #[tokio::test]
+    async fn save_document_fallback_round_trip() {
+        use mongodb::bson::{oid::ObjectId, Bson, DateTime, Document};
+
+        let saver_db_str = env::var("MongoDbSaverStr").expect("need saver db str");
+        let saver = MongodbSaver::init(saver_db_str.as_str()).await;
+        let collection = "msaver_test_save_document";
+        let coll = saver.get_collection::<Document>(collection);
+        coll.drop().await.expect("drop test collection");
+
+        let id = doc! { "run": ObjectId::new().to_hex(), "seq": 7_i64 };
+        let ts = DateTime::now();
+        let document = doc! {
+            "_id": id.clone(),
+            "metadata": { "dir": "in", "ts": ts },
+            "data": { "type": "welcome", "payload": { "current_tick": 2_281_599_i64 } },
+        };
+
+        // Force the fallback path twice: two local copies of the same document.
+        for _ in 0..2 {
+            assert!(
+                MongodbSaver::write_local_inner(saver.sqlite_pool.clone(), collection, &document)
+                    .await
+            );
+        }
+        saver.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+        saver
+            .clean_local()
+            .expect("drain starts")
+            .await
+            .expect("drain finishes");
+
+        assert_eq!(coll.count_documents(doc! {}).await.expect("count"), 1);
+        let stored = coll
+            .find_one(doc! {})
+            .await
+            .expect("find")
+            .expect("one doc");
+        assert_eq!(stored.get("_id"), Some(&Bson::Document(id)));
+        let meta = stored.get_document("metadata").expect("metadata");
+        assert_eq!(
+            meta.get("ts"),
+            Some(&Bson::DateTime(ts)),
+            "stored: {stored}"
+        );
+        let tick = stored
+            .get_document("data")
+            .and_then(|d| d.get_document("payload"))
+            .expect("payload");
+        assert_eq!(
+            tick.get("current_tick"),
+            Some(&Bson::Int64(2_281_599)),
+            "stored: {stored}"
+        );
+
+        // The normal path with the same _id is a no-op (duplicate ignored).
+        assert!(saver
+            .save_document(collection, &document)
+            .await
+            .expect("save")
+            .is_none());
+        coll.drop().await.expect("drop test collection");
     }
 }
