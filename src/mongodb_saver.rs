@@ -10,20 +10,19 @@ use anyhow::anyhow;
 use chrono::{DateTime, Local};
 use deadpool_sqlite::{Config, Pool, Runtime};
 use futures::StreamExt;
-use mongodb::bson::{doc, Document};
+use mongodb::bson::{deserialize_from_document, doc, serialize_to_bson, Document};
 use mongodb::error::ErrorKind::BulkWrite;
 use mongodb::error::{BulkWriteError, Error, ErrorKind, WriteError, WriteFailure};
 use mongodb::options::{ClientOptions, InsertManyOptions, InsertOneOptions, WriteConcern};
 use mongodb::results::InsertOneResult;
 use mongodb::{Client, Collection, Database};
 use once_cell::sync::OnceCell;
-use qrt_log_utils::opentelemetry::metrics::{Counter, Histogram};
-use qrt_log_utils::opentelemetry::{global, KeyValue};
-use qrt_log_utils::tracing::{error, info, instrument};
+use otel_log_wrapper::opentelemetry::metrics::{Counter, Histogram};
+use otel_log_wrapper::opentelemetry::{global, KeyValue};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use tokio::task::JoinHandle;
-use tracing::{info_span, trace, warn};
+use tracing::{error, info, info_span, instrument, trace, warn};
 
 #[derive(Clone)]
 pub struct MongodbSaver {
@@ -52,10 +51,15 @@ impl MongodbSaver {
     #[instrument]
     pub async fn init(connection_str: impl AsRef<str> + Debug) -> Self {
         let connection_str = connection_str.as_ref();
-        let client_options = ClientOptions::parse(connection_str).await.unwrap();
-        let target_database = client_options.default_database.clone().unwrap();
+        let client_options = ClientOptions::parse(connection_str)
+            .await
+            .expect("client options must be provided");
+        let target_database = client_options
+            .default_database
+            .clone()
+            .expect("database must be provided in connection str");
         // Get a handle to the deployment.
-        let client = Client::with_options(client_options).unwrap();
+        let client = Client::with_options(client_options).expect("client options must be provided");
         let database = client.database(target_database.as_str());
 
         // init split database
@@ -102,15 +106,29 @@ impl MongodbSaver {
         obj: &T,
     ) -> anyhow::Result<Option<InsertOneResult>> {
         let document = info_span!("serialize_part").in_scope(|| {
-            let result = bson::to_bson(obj).unwrap();
+            let result = serialize_to_bson(obj).unwrap();
             let now = Local::now();
             doc! {"time":now, "data":&result}
         });
+        self.save_document(collection_name, &document).await
+    }
+
+    /// Insert `document` as-is: no `{time, data}` wrapper, and the caller may set `_id`.
+    ///
+    /// Same failure handling as [`Self::save_collection`]: a duplicate `_id` (E11000)
+    /// returns `Ok(None)`, and an error or a 10 s timeout writes the document to the
+    /// local SQLite fallback. Setting `_id` makes a later drain of that copy idempotent.
+    #[instrument(skip(self, document))]
+    pub async fn save_document(
+        &self,
+        collection_name: impl AsRef<str> + Debug,
+        document: &Document,
+    ) -> anyhow::Result<Option<InsertOneResult>> {
         tokio::select! {
-            result = MongodbSaver::save_collection_inner(self.get_collection(collection_name.as_ref()), &document)=>{
+            result = MongodbSaver::save_collection_inner(self.get_collection(collection_name.as_ref()), document)=>{
                 if result.is_err() {
                     // this function is called outside of this module, can save to local now
-                    if MongodbSaver::write_local_inner(self.sqlite_pool.clone(), collection_name.as_ref(), &document).await {
+                    if MongodbSaver::write_local_inner(self.sqlite_pool.clone(), collection_name.as_ref(), document).await {
                         self.dirty.store(true, SeqCst);
                     }
                 }
@@ -119,7 +137,7 @@ impl MongodbSaver {
             _=tokio::time::sleep(Duration::from_secs(10))=>{
                 let msg="mongodb save timeout, write local now";
                 warn!(msg);
-                if MongodbSaver::write_local_inner(self.sqlite_pool.clone(), collection_name.as_ref(), &document).await {
+                if MongodbSaver::write_local_inner(self.sqlite_pool.clone(), collection_name.as_ref(), document).await {
                     self.dirty.store(true, SeqCst);
                 }
                 Err(anyhow!(msg))
@@ -134,7 +152,7 @@ impl MongodbSaver {
         obj: &T,
         now: DateTime<Local>,
     ) -> anyhow::Result<Option<InsertOneResult>> {
-        let result = bson::to_bson(obj)?;
+        let result = serialize_to_bson(obj)?;
         let document = doc! {"time":now, "data":&result};
         MongodbSaver::save_collection_inner(self.get_collection(collection_name), &document).await
     }
@@ -149,7 +167,7 @@ impl MongodbSaver {
         let documents = info_span!("batch_serialize_part").in_scope(|| {
             objs.iter()
                 // TODO
-                .map(|obj| doc! {"time":now, "data":bson::to_bson(obj).unwrap()})
+                .map(|obj| doc! {"time":now, "data":serialize_to_bson(obj).unwrap()})
                 .collect::<Vec<_>>()
         });
         tokio::select! {
@@ -333,7 +351,7 @@ impl MongodbSaver {
         match next {
             None => Err(anyhow!("not found")),
             Some(Err(e)) => Err(anyhow!(e)),
-            Some(Ok(value)) => match bson::from_document(value) {
+            Some(Ok(value)) => match deserialize_from_document(value) {
                 Ok(value) => Ok(value),
                 Err(e) => Err(anyhow!(e)),
             },
@@ -370,7 +388,12 @@ impl MongodbSaver {
         let vec = array
             .iter()
             .map(|data_element| {
-                let data = serde_json::to_string(&data_element).unwrap();
+                // Canonical extended JSON keeps BSON types (Int64, Double, dates) through
+                // the SQLite round trip; plain serde_json turned small Int64 into Int32.
+                let data = match serialize_to_bson(&data_element) {
+                    Ok(bson) => bson.into_canonical_extjson().to_string(),
+                    Err(_) => serde_json::to_string(&data_element).unwrap(),
+                };
                 RowData {
                     id: 0,
                     collection_name: collection_name.as_ref().to_string(),
@@ -434,14 +457,17 @@ impl MongodbSaver {
         info!("start to get_sqlite_cnt");
         let conn = pool.get().await.unwrap();
         conn.interact(|conn| {
-            match conn.query_row_and_then("SELECT count(id) FROM saved", [], |row| row.get(0)) {
+            // SQLite count() is an i64; newer rusqlite has no FromSql for u64.
+            match conn.query_row_and_then("SELECT count(id) FROM saved", [], |row| {
+                row.get::<_, i64>(0)
+            }) {
                 Err(e) => {
                     error!("failed to get sqlite cnt {}", e);
                     None
                 }
                 Ok(cnt) => {
                     info!("sqlite cnt is {}", cnt);
-                    Some(cnt)
+                    u64::try_from(cnt).ok()
                 }
             }
         })
@@ -588,8 +614,8 @@ impl MongodbSaver {
 mod test {
     use std::env;
 
-    use mongodb::bson::doc;
-    use qrt_log_utils::{init_logger, LoggerConfig};
+    use mongodb::bson::{doc, serialize_to_bson};
+    use otel_log_wrapper::LoggerConfig;
     use serde::Serialize;
 
     use crate::mongodb_saver::MongodbSaver;
@@ -601,8 +627,11 @@ mod test {
 
     #[tokio::test]
     async fn test_sqlite() {
-        init_logger("msaver", LoggerConfig::default());
-        let result = bson::to_bson(&TestData { num: 1 }).unwrap();
+        LoggerConfig::builder("msaver")
+            .log_directives("off,msaver=info")
+            .init()
+            .expect("failed to initialize OpenTelemetry logger");
+        let result = serialize_to_bson(&TestData { num: 1 }).unwrap();
         let now = chrono::Local::now();
         let document = doc! {"time":now, "data":&result};
 
@@ -622,7 +651,7 @@ mod test {
 
     #[tokio::test]
     async fn test_bunk() {
-        let result = bson::to_bson(&TestData { num: 2 }).unwrap();
+        let result = serialize_to_bson(&TestData { num: 2 }).unwrap();
         let now = chrono::Local::now();
         let document = doc! {"time":now, "data":&result};
 
@@ -639,5 +668,71 @@ mod test {
         // tokio::time::sleep(Duration::from_secs(3600)).await;
         // mongodb_saver.write_local("aaa", &document).await;
         // mongodb_saver.pop_local().await;
+    }
+
+    /// A document with a caller-set `_id` and a BSON date must come back from the SQLite
+    /// fallback with the same `_id` and field types, and a second drain must not duplicate.
+    #[tokio::test]
+    async fn save_document_fallback_round_trip() {
+        use mongodb::bson::{oid::ObjectId, Bson, DateTime, Document};
+
+        let saver_db_str = env::var("MongoDbSaverStr").expect("need saver db str");
+        let saver = MongodbSaver::init(saver_db_str.as_str()).await;
+        let collection = "msaver_test_save_document";
+        let coll = saver.get_collection::<Document>(collection);
+        coll.drop().await.expect("drop test collection");
+
+        let id = doc! { "run": ObjectId::new().to_hex(), "seq": 7_i64 };
+        let ts = DateTime::now();
+        let document = doc! {
+            "_id": id.clone(),
+            "metadata": { "dir": "in", "ts": ts },
+            "data": { "type": "welcome", "payload": { "current_tick": 2_281_599_i64 } },
+        };
+
+        // Force the fallback path twice: two local copies of the same document.
+        for _ in 0..2 {
+            assert!(
+                MongodbSaver::write_local_inner(saver.sqlite_pool.clone(), collection, &document)
+                    .await
+            );
+        }
+        saver.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+        saver
+            .clean_local()
+            .expect("drain starts")
+            .await
+            .expect("drain finishes");
+
+        assert_eq!(coll.count_documents(doc! {}).await.expect("count"), 1);
+        let stored = coll
+            .find_one(doc! {})
+            .await
+            .expect("find")
+            .expect("one doc");
+        assert_eq!(stored.get("_id"), Some(&Bson::Document(id)));
+        let meta = stored.get_document("metadata").expect("metadata");
+        assert_eq!(
+            meta.get("ts"),
+            Some(&Bson::DateTime(ts)),
+            "stored: {stored}"
+        );
+        let tick = stored
+            .get_document("data")
+            .and_then(|d| d.get_document("payload"))
+            .expect("payload");
+        assert_eq!(
+            tick.get("current_tick"),
+            Some(&Bson::Int64(2_281_599)),
+            "stored: {stored}"
+        );
+
+        // The normal path with the same _id is a no-op (duplicate ignored).
+        assert!(saver
+            .save_document(collection, &document)
+            .await
+            .expect("save")
+            .is_none());
+        coll.drop().await.expect("drop test collection");
     }
 }
